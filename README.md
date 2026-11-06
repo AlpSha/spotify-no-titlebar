@@ -243,7 +243,7 @@ safe, not crash.
 
 ## Credits
 
-Diagnosed and built by **Alphawk**, with Claude (Anthropic) doing the deep
+Diagnosed and built by [@AlpSha](https://github.com/AlpSha), with Claude (Anthropic) doing the deep
 CEF/CDP spelunking. Born from one very stubborn white bar on
 [niri](https://github.com/YaLTeR/niri).
 
