@@ -2,9 +2,18 @@
 # cef_noframe installer — builds the shim and wires it into a per-user
 # Spotify launcher so the CEF white title bar is gone on every launch.
 #
+# Usage: ./install.sh [/path/to/spotify/libcef.so]
+#
+# By default the shim is compiled against the CEF C API headers for the exact
+# CEF version your Spotify ships (fetched once from Spotify's CEF CDN and
+# cached), so no struct offsets are hardcoded. If that isn't possible it falls
+# back to the hardcoded-offset build (src/cef_noframe.c).
+#
 # Env overrides:
-#   PREFIX=~/.local            install prefix for the .so
+#   PREFIX=~/.local                 install prefix for the .so
 #   SPOTIFY_DESKTOP=/path.desktop   base launcher to derive from
+#   CEF_INCLUDE_DIR=/path           dir containing CEF's include/ (skip download)
+#   CEF_NOFRAME_LEGACY=1            skip headers, use the hardcoded-offset build
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -12,8 +21,10 @@ PREFIX="${PREFIX:-$HOME/.local}"
 LIBDIR="$PREFIX/lib"
 SO_PATH="$LIBDIR/cef-noframe.so"
 APP_DIR="$HOME/.local/share/applications"
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/spotify-cef-noframe"
+CEF_CDN="https://cef-builds.spotifycdn.com"
 
-# CEF branch (= chromium build number, 3rd version field) the shim's
+# CEF branch (= chromium build number, 3rd version field) the legacy build's
 # default offsets were derived for.
 SUPPORTED_BRANCH="7559"
 
@@ -23,31 +34,80 @@ die()  { printf '\033[1;31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
 
 command -v cc >/dev/null 2>&1 || die "a C compiler (cc/gcc) is required"
 
-# --- locate libcef.so to report the CEF/chromium version ------------------
-CEF_LIB=""
-for p in /opt/spotify/libcef.so /usr/share/spotify/libcef.so \
-         /usr/lib/spotify/libcef.so \
-         "$HOME/.local/share/spotify-launcher/install/usr/share/spotify/libcef.so"; do
-  [ -e "$p" ] && { CEF_LIB="$p"; break; }
-done
-
+# --- locate libcef.so and read its exact CEF version ----------------------
+CEF_LIB="${1:-}"
 if [ -n "$CEF_LIB" ]; then
-  CHROMIUM_VER="$(strings "$CEF_LIB" 2>/dev/null | grep -oE 'chromium-[0-9.]+' | head -1 | sed 's/chromium-//')"
-  CEF_BRANCH="$(printf '%s\n' "$CHROMIUM_VER" | cut -d. -f3)"
-  say "Detected Spotify CEF build: chromium-${CHROMIUM_VER:-unknown} (CEF branch ${CEF_BRANCH:-?})"
-  if [ -n "$CEF_BRANCH" ] && [ "$CEF_BRANCH" != "$SUPPORTED_BRANCH" ]; then
-    warn "Built-in offsets target CEF branch $SUPPORTED_BRANCH; yours is $CEF_BRANCH."
-    warn "It may still work (offsets only move on bigger CEF jumps). If the bar"
-    warn "stays, see README 'Recomputing offsets' / use CEF_NOFRAME_DEBUG=1."
-  fi
+  [ -e "$CEF_LIB" ] || die "libcef.so not found at $CEF_LIB"
 else
-  warn "Could not find libcef.so (non-standard Spotify install?). Continuing anyway."
+  for p in /opt/spotify/libcef.so /usr/share/spotify/libcef.so \
+           /usr/lib/spotify/libcef.so \
+           "$HOME/.local/share/spotify-launcher/install/usr/share/spotify/libcef.so"; do
+    [ -e "$p" ] && { CEF_LIB="$p"; break; }
+  done
+fi
+
+CEF_VERSION=""   # e.g. 151.3.18+gbeff58d+chromium-151.0.7922.138
+CEF_BRANCH=""
+if [ -n "$CEF_LIB" ]; then
+  CEF_VERSION="$(grep -a -oE '[0-9]+\.[0-9]+\.[0-9]+\+g[0-9a-f]{7}\+chromium-[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' \
+                 "$CEF_LIB" 2>/dev/null | head -1 || true)"
+  CEF_BRANCH="$(printf '%s\n' "${CEF_VERSION##*chromium-}" | cut -d. -f3)"
+  say "Found $CEF_LIB"
+  say "Detected Spotify CEF build: ${CEF_VERSION:-unknown}"
+else
+  warn "Could not find libcef.so (non-standard Spotify install?)."
+  warn "Pass its path: ./install.sh /path/to/spotify/libcef.so"
+fi
+
+# --- get CEF headers matching that version (cached) -----------------------
+# Only include/ is kept; the tarball is streamed, never written to disk.
+fetch_headers() {
+  local ver="$1" dest="$CACHE_DIR/$1" tmp url
+  [ -f "$dest/include/capi/views/cef_window_delegate_capi.h" ] && { echo "$dest"; return 0; }
+  command -v curl  >/dev/null 2>&1 || { warn "curl not found";  return 1; }
+  command -v bzip2 >/dev/null 2>&1 || { warn "bzip2 not found"; return 1; }
+  url="$CEF_CDN/cef_binary_${ver}_linux64_minimal.tar.bz2"
+  say "Downloading CEF $ver headers (streams a ~300 MB tarball, keeps ~4 MB)..." >&2
+  mkdir -p "$CACHE_DIR"
+  tmp="$(mktemp -d "$CACHE_DIR/.tmp.XXXXXX")"
+  if curl -fL --progress-bar "$url" \
+       | tar xjf - -C "$tmp" --strip-components=1 --wildcards '*/include/*' \
+     && [ -f "$tmp/include/capi/views/cef_window_delegate_capi.h" ]; then
+    rm -rf "$dest"; mv "$tmp" "$dest"
+    echo "$dest"
+  else
+    rm -rf "$tmp"
+    warn "Could not fetch $url"
+    return 1
+  fi
+}
+
+INC_DIR=""
+if [ -n "${CEF_NOFRAME_LEGACY:-}" ]; then
+  say "CEF_NOFRAME_LEGACY set: using the hardcoded-offset build"
+elif [ -n "${CEF_INCLUDE_DIR:-}" ]; then
+  [ -f "$CEF_INCLUDE_DIR/include/capi/views/cef_window_delegate_capi.h" ] \
+    || die "CEF_INCLUDE_DIR=$CEF_INCLUDE_DIR has no include/capi/views/cef_window_delegate_capi.h"
+  INC_DIR="$CEF_INCLUDE_DIR"
+elif [ -n "$CEF_VERSION" ]; then
+  INC_DIR="$(fetch_headers "$CEF_VERSION")" || INC_DIR=""
 fi
 
 # --- build ----------------------------------------------------------------
 say "Building shim -> $SO_PATH"
 mkdir -p "$LIBDIR"
-cc -shared -fPIC -O2 -o "$SO_PATH" "$REPO_DIR/src/cef_noframe.c" -ldl
+if [ -n "$INC_DIR" ] && \
+   cc -shared -fPIC -O2 -I"$INC_DIR" -o "$SO_PATH" "$REPO_DIR/src/cef_noframe_capi.c" -ldl; then
+  say "Built against CEF headers in $INC_DIR (no hardcoded offsets)"
+else
+  [ -z "${CEF_NOFRAME_LEGACY:-}" ] && warn "Falling back to the hardcoded-offset build."
+  if [ -n "$CEF_BRANCH" ] && [ "$CEF_BRANCH" != "$SUPPORTED_BRANCH" ]; then
+    warn "Built-in offsets target CEF branch $SUPPORTED_BRANCH; yours is $CEF_BRANCH."
+    warn "It may still work (offsets only move on bigger CEF jumps). If the bar"
+    warn "stays, see README 'Recomputing offsets' / use CEF_NOFRAME_DEBUG=1."
+  fi
+  cc -shared -fPIC -O2 -o "$SO_PATH" "$REPO_DIR/src/cef_noframe.c" -ldl
+fi
 say "Built $(du -h "$SO_PATH" | cut -f1) shared object"
 
 # --- find a base .desktop to derive the launcher from ---------------------

@@ -4,7 +4,7 @@
 WMs (niri / Sway / Hyprland / river / …) — no Flatpak, no Snap, no patched
 binary, no Spicetify.**
 
-A ~40-line `LD_PRELOAD` shim that forces Spotify's CEF window to be
+A small `LD_PRELOAD` shim that forces Spotify's CEF window to be
 *frameless*, the way it was before the regression.
 
 ![before/after](docs/before-after.png) <!-- optional: drop a screenshot here -->
@@ -60,10 +60,30 @@ window. Spotify already ships its own draggable region (`.body-drag-top`), so
 everything (dragging, resizing, its own controls) keeps working.
 
 No binary is modified. It's pure runtime interposition of a documented ABI,
-trivially reversible, and survives Spotify updates **as long as the CEF major
-version (struct layout) doesn't change**.
+and trivially reversible.
 
-### Offsets
+### Built against your exact CEF version
+
+`install.sh` reads the full CEF version string out of Spotify's `libcef.so`
+(e.g. `151.3.18+gbeff58d+chromium-151.0.7922.138`), fetches the matching CEF
+C API headers from Spotify's own CEF build CDN
+(`cef-builds.spotifycdn.com`), and compiles `src/cef_noframe_capi.c` against
+them. The compiler works out the struct layout, so **there are no hardcoded
+offsets** and a CEF upgrade just needs a re-run of `./install.sh`.
+
+The download is the `_minimal` CEF tarball (~300 MB). It is streamed straight
+into `tar` and only `include/` (~4 MB) is kept, cached under
+`~/.cache/spotify-cef-noframe/<cef-version>/`, so re-runs for the same
+version don't download again.
+
+If the headers can't be fetched (offline, no `curl`/`bzip2`, CDN missing that
+version), the installer falls back to the hardcoded-offset build described
+below.
+
+Thanks to [@avosirenfal](https://github.com/avosirenfal) for this approach
+(issue #1).
+
+### Offsets (fallback build)
 
 `cef_window_delegate_t` flattened layout (x86-64, 8-byte pointers):
 
@@ -76,8 +96,8 @@ CefWindowDelegate: is_frameless = method #11 (10 before it)  +80
   => with_standard_window_buttons @ 216
 ```
 
-Defaults target **CEF branch 7559 (chromium-144.0.7559)** — what Spotify
-shipped at time of writing. The shim validates the delegate's self-reported
+Defaults target **CEF branch 7559 (chromium-144.0.7559)** and were verified
+unchanged on **7922 (chromium-151.0.7922)**. The shim validates the delegate's self-reported
 `size` at runtime before touching memory, so a layout mismatch fails *safe*
 (no patch, no crash) rather than corrupting anything.
 
@@ -85,6 +105,8 @@ shipped at time of writing. The shim validates the delegate's self-reported
 
 * A native Spotify install (AUR `spotify`, official `.deb`, `spotify-launcher`).
 * A C compiler (`gcc`/`clang`), `bash`.
+* `curl` and `bzip2` to fetch the matching CEF headers (optional — without
+  them the hardcoded-offset fallback is built).
 * x86-64. (Other arches: pointer size assumptions still hold at 8 bytes on
   64-bit; offsets are the same.)
 
@@ -95,6 +117,21 @@ git clone <your-repo-url> spotify-cef-noframe
 cd spotify-cef-noframe
 ./install.sh
 ```
+
+If your Spotify lives somewhere unusual, pass its `libcef.so`:
+
+```sh
+./install.sh /path/to/spotify/libcef.so
+```
+
+Installer options (environment variables):
+
+| Variable | Effect |
+| --- | --- |
+| `CEF_INCLUDE_DIR=/path` | Use CEF headers you already have (`/path/include/capi/...`), skip the download |
+| `CEF_NOFRAME_LEGACY=1` | Skip headers entirely; build the hardcoded-offset version |
+| `PREFIX=~/.local` | Where `lib/cef-noframe.so` goes |
+| `SPOTIFY_DESKTOP=/path.desktop` | The system launcher to derive from |
 
 Then fully quit Spotify and relaunch it from your app launcher:
 
@@ -108,6 +145,11 @@ system one — `spotify.desktop` for the AUR/`.deb` package, or
 `spotify-launcher.desktop` for `spotify-launcher`) that preloads it. The
 per-user copy shadows the stock entry, so no duplicate shows up in your app
 menu, and the system install is left untouched.
+
+### NixOS
+
+See [avosirenfal/nixos-spotify-no-titlebar](https://github.com/avosirenfal/nixos-spotify-no-titlebar)
+for a Nix expression that builds the same shim against Spotify's CEF.
 
 ## Uninstall
 
@@ -141,17 +183,18 @@ Run with logging:
 CEF_NOFRAME_DEBUG=1 LD_PRELOAD=~/.local/lib/cef-noframe.so spotify 2>&1 | grep cef-noframe
 ```
 
-* `frameless forced (delegate size=312, …)` → working. `312` is the expected
-  size for chromium-144.0.7559; a different number means a different CEF.
-* `SKIP: delegate size=… < required …` → offsets don't match your CEF
-  version. See below.
+* `frameless forced (…)` → working.
+* `SKIP: delegate size=… < required …` → the shim was built for a different
+  CEF than Spotify is running (usually: Spotify updated). Re-run
+  `./install.sh`.
 
 A/B test instantly without uninstalling: `CEF_NOFRAME_DISABLE=1`.
 
-### Recomputing offsets for a new CEF version
+### Recomputing offsets for a new CEF version (fallback build only)
 
-If a Spotify update brings the bar back, the CEF major version likely changed
-the delegate struct layout. You don't need to recompile to experiment —
+If a Spotify update brings the bar back, first just re-run `./install.sh` —
+the header build adapts automatically. The steps below only matter if you're
+on the hardcoded-offset fallback and the CEF struct layout changed. You don't need to recompile to experiment —
 override at runtime:
 
 ```sh
@@ -194,8 +237,8 @@ install is modified.
 way; this targets native installs (the whole point is avoiding Flatpak). Snap
 may work if the snap can see the `.so` path — untested.
 
-**Will updates break it?** Spotify app updates: fine. A CEF *major* bump:
-recompute the offset (above). The runtime size-check makes a mismatch fail
+**Will updates break it?** Spotify app updates: fine. If an update moves to a
+new CEF version and the bar returns, re-run `./install.sh`. The runtime size-check makes a mismatch fail
 safe, not crash.
 
 ## Credits
